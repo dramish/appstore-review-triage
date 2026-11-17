@@ -1,7 +1,14 @@
 import { readFile } from "node:fs/promises";
 import path from "node:path";
 import { GoogleGenAI, ThinkingLevel } from "@google/genai";
+import pRetry, { AbortError } from "p-retry";
 import { GEMINI_MODEL } from "./config";
+import {
+  noteRateLimit,
+  noteRequestSuccess,
+  parseRetryAfterSeconds,
+  waitForRequestSlot,
+} from "./pacer";
 import {
   ClassificationBatch,
   toGeminiSchema,
@@ -25,9 +32,44 @@ export type ClassifyBatchResult = {
   issues: string[];
   usage: ClassifyBatchUsage;
   latencyMs: number;
+  failed: boolean;
+  recoveredReviewIds: string[];
+  failedReviewIds: string[];
+};
+
+type SingleBatchResult = {
+  results: ReviewClassification[];
+  pipelineIssues: string[];
+  usage: ClassifyBatchUsage;
+  failed: boolean;
+};
+
+type RetryAfterTracker = {
+  retryAfterSeconds?: number;
+};
+
+type GeneratedContent = {
+  text: string;
+  usage: ClassifyBatchUsage;
 };
 
 const PROMPT_PATH = path.join(process.cwd(), "prompts", "classify-v1.txt");
+const REQUEST_TIMEOUT_MS = 30_000;
+const MAX_RETRIES = 4;
+const RETRYABLE_STATUSES = new Set([429, 500, 503]);
+const NETWORK_ERROR_CODES = new Set([
+  "ECONNABORTED",
+  "ECONNREFUSED",
+  "ECONNRESET",
+  "EHOSTUNREACH",
+  "ENETUNREACH",
+  "ENOTFOUND",
+  "EAI_AGAIN",
+  "ETIMEDOUT",
+  "UND_ERR_CONNECT_TIMEOUT",
+  "UND_ERR_HEADERS_TIMEOUT",
+  "UND_ERR_SOCKET",
+]);
 const EMPTY_USAGE: ClassifyBatchUsage = {
   promptTokens: 0,
   outputTokens: 0,
@@ -56,6 +98,131 @@ function toUsage(
     outputTokens: usageMetadata?.candidatesTokenCount ?? 0,
     totalTokens: usageMetadata?.totalTokenCount ?? 0,
   };
+}
+
+function addUsage(
+  left: ClassifyBatchUsage,
+  right: ClassifyBatchUsage,
+): ClassifyBatchUsage {
+  return {
+    promptTokens: left.promptTokens + right.promptTokens,
+    outputTokens: left.outputTokens + right.outputTokens,
+    totalTokens: left.totalTokens + right.totalTokens,
+  };
+}
+
+function errorMessage(error: unknown): string {
+  return error instanceof Error ? error.message : String(error);
+}
+
+function getHttpStatus(error: unknown): number | undefined {
+  if (typeof error !== "object" || error === null || !("status" in error)) {
+    return undefined;
+  }
+
+  const status = (error as { status?: unknown }).status;
+  return typeof status === "number" ? status : undefined;
+}
+
+function getErrorCode(error: unknown): string | undefined {
+  if (typeof error !== "object" || error === null) {
+    return undefined;
+  }
+
+  const code = (error as { code?: unknown }).code;
+  if (typeof code === "string") {
+    return code;
+  }
+
+  return getErrorCode((error as { cause?: unknown }).cause);
+}
+
+function isNetworkOrTimeoutError(error: unknown): boolean {
+  if (!(error instanceof Error)) {
+    return false;
+  }
+
+  const code = getErrorCode(error);
+  if (code && NETWORK_ERROR_CODES.has(code)) {
+    return true;
+  }
+
+  if (error.name === "TimeoutError" || error.name === "AbortError") {
+    return true;
+  }
+
+  return /fetch failed|failed to fetch|load failed|network|socket hang up|other side closed|terminated|timed? ?out|timeout|aborted|ECONN|ENOTFOUND|EAI_AGAIN|UND_ERR/i.test(
+    `${error.name} ${error.message}`,
+  );
+}
+
+function isRetryableError(error: unknown): boolean {
+  const status = getHttpStatus(error);
+  if (status !== undefined && status >= 400) {
+    return RETRYABLE_STATUSES.has(status);
+  }
+
+  return isNetworkOrTimeoutError(error);
+}
+
+function failFastMessage(error: unknown): string {
+  const status = getHttpStatus(error);
+  return `Gemini request failed with HTTP ${status}. Check GEMINI_API_KEY and GEMINI_MODEL (${GEMINI_MODEL}); the API key or model name may be invalid. Original error: ${errorMessage(error)}`;
+}
+
+function extractFirstJsonObject(text: string): string | undefined {
+  const start = text.indexOf("{");
+  if (start === -1) {
+    return undefined;
+  }
+
+  let depth = 0;
+  let inString = false;
+  let escaped = false;
+
+  for (let index = start; index < text.length; index += 1) {
+    const character = text[index];
+
+    if (inString) {
+      if (escaped) {
+        escaped = false;
+      } else if (character === "\\") {
+        escaped = true;
+      } else if (character === '"') {
+        inString = false;
+      }
+      continue;
+    }
+
+    if (character === '"') {
+      inString = true;
+    } else if (character === "{") {
+      depth += 1;
+    } else if (character === "}") {
+      depth -= 1;
+      if (depth === 0) {
+        return text.slice(start, index + 1);
+      }
+    }
+  }
+
+  return undefined;
+}
+
+function parseJsonLoose(text: string): unknown {
+  try {
+    return JSON.parse(text);
+  } catch {
+    // Fall through to markdown/extra-text cleanup.
+  }
+
+  const unfenced = text.replace(/```(?:json)?/gi, "").replace(/```/g, "");
+  const candidate = extractFirstJsonObject(unfenced);
+  if (!candidate) {
+    throw new Error("No JSON object found in the response text.");
+  }
+
+  return JSON.parse(candidate);
 }
 
 function collectIssues(
@@ -106,6 +273,275 @@ function collectIssues(
   return issues;
 }
 
+function createTrackingFetch(tracker: RetryAfterTracker): typeof fetch {
+  return async (input, init) => {
+    const response = await fetch(input, init);
+
+    if (response.status === 429) {
+      const retryAfterSeconds = parseRetryAfterSeconds(
+        response.headers.get("retry-after"),
+      );
+      if (retryAfterSeconds !== undefined) {
+        tracker.retryAfterSeconds = retryAfterSeconds;
+      }
+    }
+
+    return response;
+  };
+}
+
+function contentTypeConfig(systemInstruction: string) {
+  return {
+    systemInstruction,
+    temperature: 0,
+    responseMimeType: "application/json",
+    responseSchema: toGeminiSchema(ClassificationBatch),
+    thinkingConfig: { thinkingLevel: ThinkingLevel.MINIMAL },
+  };
+}
+
+async function generateWithRetry(
+  ai: GoogleGenAI,
+  contents: string,
+  systemInstruction: string,
+  tracker: RetryAfterTracker,
+): Promise<GeneratedContent> {
+  return pRetry(
+    async () => {
+      tracker.retryAfterSeconds = undefined;
+      await waitForRequestSlot();
+
+      try {
+        const response = await ai.models.generateContent({
+          model: GEMINI_MODEL,
+          contents,
+          config: contentTypeConfig(systemInstruction),
+        });
+
+        noteRequestSuccess();
+        return {
+          text: response.text ?? "",
+          usage: toUsage(response.usageMetadata),
+        };
+      } catch (error) {
+        const status = getHttpStatus(error);
+        if (status === 400 || status === 403) {
+          throw new AbortError(failFastMessage(error));
+        }
+        throw error;
+      }
+    },
+    {
+      retries: MAX_RETRIES,
+      minTimeout: 1_000,
+      factor: 2,
+      maxTimeout: 60_000,
+      randomize: true,
+      onFailedAttempt: ({ error }) => {
+        if (getHttpStatus(error) === 429) {
+          noteRateLimit(tracker.retryAfterSeconds);
+        }
+      },
+      shouldRetry: ({ error }) => isRetryableError(error),
+    },
+  );
+}
+
+async function generateOnce(
+  ai: GoogleGenAI,
+  contents: string,
+  systemInstruction: string,
+  tracker: RetryAfterTracker,
+): Promise<GeneratedContent> {
+  tracker.retryAfterSeconds = undefined;
+  await waitForRequestSlot();
+
+  try {
+    const response = await ai.models.generateContent({
+      model: GEMINI_MODEL,
+      contents,
+      config: contentTypeConfig(systemInstruction),
+    });
+
+    noteRequestSuccess();
+    return {
+      text: response.text ?? "",
+      usage: toUsage(response.usageMetadata),
+    };
+  } catch (error) {
+    const status = getHttpStatus(error);
+    if (status === 429) {
+      noteRateLimit(tracker.retryAfterSeconds);
+    }
+    if (status === 400 || status === 403) {
+      throw new Error(failFastMessage(error));
+    }
+    throw error;
+  }
+}
+
+async function repairJson(
+  ai: GoogleGenAI,
+  reviews: ClassificationInput[],
+  invalidOutput: string,
+  validationErrors: string,
+  systemInstruction: string,
+  tracker: RetryAfterTracker,
+): Promise<{ content?: GeneratedContent; error?: string }> {
+  const contents = [
+    "Your previous response could not be validated. Return corrected JSON only, with no markdown, code fences, or commentary.",
+    "Original reviews:",
+    reviews.map(formatReview).join("\n"),
+    "Previous invalid response:",
+    invalidOutput || "(empty response)",
+    "Validation errors:",
+    validationErrors,
+  ].join("\n\n");
+
+  try {
+    const content = await generateOnce(
+      ai,
+      contents,
+      systemInstruction,
+      tracker,
+    );
+    return { content };
+  } catch (error) {
+    return { error: errorMessage(error) };
+  }
+}
+
+async function classifyReviews(
+  reviews: ClassificationInput[],
+  ai: GoogleGenAI,
+  systemInstruction: string,
+  tracker: RetryAfterTracker,
+): Promise<SingleBatchResult> {
+  const pipelineIssues: string[] = [];
+  let usage = { ...EMPTY_USAGE };
+
+  let generated: GeneratedContent;
+  try {
+    generated = await generateWithRetry(
+      ai,
+      reviews.map(formatReview).join("\n"),
+      systemInstruction,
+      tracker,
+    );
+  } catch (error) {
+    return {
+      results: [],
+      pipelineIssues: [`Gemini request failed: ${errorMessage(error)}`],
+      usage,
+      failed: true,
+    };
+  }
+
+  usage = addUsage(usage, generated.usage);
+
+  if (!generated.text.trim()) {
+    pipelineIssues.push("Gemini returned an empty response.");
+  }
+
+  let parsed: ReturnType<typeof ClassificationBatch.safeParse> | undefined;
+  let validationErrors: string | undefined;
+
+  try {
+    parsed = ClassificationBatch.safeParse(parseJsonLoose(generated.text));
+  } catch (error) {
+    validationErrors = `Response was not valid JSON: ${errorMessage(error)}`;
+  }
+
+  if (parsed && !parsed.success) {
+    validationErrors = `Response failed schema validation: ${parsed.error.message}`;
+  }
+
+  if (!parsed || !parsed.success) {
+    pipelineIssues.push(validationErrors ?? "Response was invalid.");
+
+    const repair = await repairJson(
+      ai,
+      reviews,
+      generated.text,
+      validationErrors ?? "Unknown validation error.",
+      systemInstruction,
+      tracker,
+    );
+
+    if (repair.content) {
+      usage = addUsage(usage, repair.content.usage);
+    }
+    if (repair.error) {
+      pipelineIssues.push(`Repair call failed: ${repair.error}`);
+    }
+
+    if (repair.content) {
+      try {
+        const repairedParsed = ClassificationBatch.safeParse(
+          parseJsonLoose(repair.content.text),
+        );
+        if (repairedParsed.success) {
+          parsed = repairedParsed;
+        } else {
+          pipelineIssues.push(
+            `Repair response failed schema validation: ${repairedParsed.error.message}`,
+          );
+        }
+      } catch (error) {
+        pipelineIssues.push(
+          `Repair response was not valid JSON: ${errorMessage(error)}`,
+        );
+      }
+    }
+  }
+
+  if (!parsed || !parsed.success) {
+    pipelineIssues.push("Batch marked as failed after one repair attempt.");
+    return {
+      results: [],
+      pipelineIssues,
+      usage,
+      failed: true,
+    };
+  }
+
+  return {
+    results: parsed.data.results,
+    pipelineIssues,
+    usage,
+    failed: false,
+  };
+}
+
+function mergeResults(
+  mainResults: ReviewClassification[],
+  recoveredResults: Map<string, ReviewClassification>,
+  reviews: ClassificationInput[],
+): ReviewClassification[] {
+  const resultsById = new Map(
+    mainResults.map((result) => [result.reviewId, result]),
+  );
+
+  for (const [reviewId, result] of recoveredResults) {
+    resultsById.set(reviewId, result);
+  }
+
+  const ordered: ReviewClassification[] = [];
+  for (const review of reviews) {
+    const result = resultsById.get(review.id);
+    if (result) {
+      ordered.push(result);
+      resultsById.delete(review.id);
+    }
+  }
+
+  for (const result of resultsById.values()) {
+    ordered.push(result);
+  }
+
+  return ordered;
+}
+
 export async function classifyBatch(
   reviews: ClassificationInput[],
 ): Promise<ClassifyBatchResult> {
@@ -115,83 +551,110 @@ export async function classifyBatch(
   }
 
   const systemInstruction = await readFile(PROMPT_PATH, "utf8");
-  const ai = new GoogleGenAI({ apiKey });
+  const tracker: RetryAfterTracker = {};
+  const ai = new GoogleGenAI({
+    apiKey,
+    httpOptions: {
+      timeout: REQUEST_TIMEOUT_MS,
+      fetch: createTrackingFetch(tracker),
+    },
+  });
   const startedAt = performance.now();
 
-  let responseText: string | undefined;
-  let usage = EMPTY_USAGE;
+  const main = await classifyReviews(reviews, ai, systemInstruction, tracker);
 
-  try {
-    const response = await ai.models.generateContent({
-      model: GEMINI_MODEL,
-      contents: reviews.map(formatReview).join("\n"),
-      config: {
-        systemInstruction,
-        temperature: 0,
-        responseMimeType: "application/json",
-        responseSchema: toGeminiSchema(ClassificationBatch),
-        thinkingConfig: { thinkingLevel: ThinkingLevel.MINIMAL },
-      },
-    });
-
-    responseText = response.text;
-    usage = toUsage(response.usageMetadata);
-  } catch (error) {
+  if (main.failed) {
     return {
       results: [],
-      issues: [
-        `Gemini request failed: ${
-          error instanceof Error ? error.message : String(error)
-        }`,
-      ],
-      usage,
+      issues: main.pipelineIssues,
+      usage: main.usage,
       latencyMs: performance.now() - startedAt,
+      failed: true,
+      recoveredReviewIds: [],
+      failedReviewIds: reviews.map((review) => review.id),
     };
   }
 
-  const latencyMs = performance.now() - startedAt;
+  const reviewsById = new Map(reviews.map((review) => [review.id, review]));
+  const resultById = new Map(
+    main.results.map((result) => [result.reviewId, result]),
+  );
 
-  if (!responseText) {
-    return {
-      results: [],
-      issues: ["Gemini returned an empty response."],
-      usage,
-      latencyMs,
-    };
+  const affectedIds = new Set<string>();
+  for (const review of reviews) {
+    if (!resultById.has(review.id)) {
+      affectedIds.add(review.id);
+    }
+  }
+  for (const result of main.results) {
+    const review = reviewsById.get(result.reviewId);
+    if (review && !validateQuote(result, review.textForModel)) {
+      affectedIds.add(result.reviewId);
+    }
   }
 
-  let parsedJson: unknown;
-  try {
-    parsedJson = JSON.parse(responseText);
-  } catch (error) {
+  const affectedReviews = reviews.filter((review) =>
+    affectedIds.has(review.id),
+  );
+
+  if (affectedReviews.length === 0) {
     return {
-      results: [],
+      results: main.results,
       issues: [
-        `Gemini response was not valid JSON: ${
-          error instanceof Error ? error.message : String(error)
-        }`,
+        ...main.pipelineIssues,
+        ...collectIssues(main.results, reviews),
       ],
-      usage,
-      latencyMs,
+      usage: main.usage,
+      latencyMs: performance.now() - startedAt,
+      failed: false,
+      recoveredReviewIds: [],
+      failedReviewIds: [],
     };
   }
 
-  const parsed = ClassificationBatch.safeParse(parsedJson);
-  if (!parsed.success) {
-    return {
-      results: [],
-      issues: [
-        `Gemini response failed schema validation: ${parsed.error.message}`,
-      ],
-      usage,
-      latencyMs,
-    };
+  const recovery = await classifyReviews(
+    affectedReviews,
+    ai,
+    systemInstruction,
+    tracker,
+  );
+
+  const recoveredResults = new Map<string, ReviewClassification>();
+  for (const result of recovery.results) {
+    const review = reviewsById.get(result.reviewId);
+    if (
+      review &&
+      affectedIds.has(result.reviewId) &&
+      validateQuote(result, review.textForModel)
+    ) {
+      recoveredResults.set(result.reviewId, result);
+    }
   }
+
+  const recoveredReviewIds = reviews
+    .filter((review) => recoveredResults.has(review.id))
+    .map((review) => review.id);
+  const failedReviewIds = reviews
+    .filter(
+      (review) =>
+        affectedIds.has(review.id) && !recoveredResults.has(review.id),
+    )
+    .map((review) => review.id);
+  const results = mergeResults(main.results, recoveredResults, reviews);
+
+  const issues = [
+    ...main.pipelineIssues,
+    ...recovery.pipelineIssues.map((issue) => `Recovery batch: ${issue}`),
+    ...collectIssues(results, reviews),
+  ];
 
   return {
-    results: parsed.data.results,
-    issues: collectIssues(parsed.data.results, reviews),
-    usage,
-    latencyMs,
+    results,
+    issues,
+    usage: addUsage(main.usage, recovery.usage),
+    latencyMs: performance.now() - startedAt,
+    failed: false,
+    recoveredReviewIds,
+    failedReviewIds,
   };
 }

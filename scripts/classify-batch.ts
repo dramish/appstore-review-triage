@@ -62,6 +62,17 @@ async function main() {
     `Tokens: prompt=${classification.usage.promptTokens}, output=${classification.usage.outputTokens}, total=${classification.usage.totalTokens}`,
   );
   console.log(`Latency: ${Math.round(classification.latencyMs)} ms`);
+  console.log(`Batch failed: ${classification.failed}`);
+  console.log(
+    `Recovered reviewIds (${classification.recoveredReviewIds.length}): ${
+      classification.recoveredReviewIds.join(", ") || "none"
+    }`,
+  );
+  console.log(
+    `Failed reviewIds (${classification.failedReviewIds.length}): ${
+      classification.failedReviewIds.join(", ") || "none"
+    }`,
+  );
   console.log(`Issues (${classification.issues.length}):`);
   for (const issue of classification.issues) {
     console.log(`  - ${issue}`);
@@ -77,6 +88,9 @@ async function main() {
     issues: classification.issues,
     usage: classification.usage,
     latencyMs: classification.latencyMs,
+    failed: classification.failed,
+    recoveredReviewIds: classification.recoveredReviewIds,
+    failedReviewIds: classification.failedReviewIds,
   };
 
   const outputDir = path.join(process.cwd(), "data");
