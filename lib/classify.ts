@@ -1,7 +1,7 @@
 import { readFile } from "node:fs/promises";
 import path from "node:path";
 import { GoogleGenAI, ThinkingLevel } from "@google/genai";
-import pRetry, { AbortError } from "p-retry";
+import pRetry from "p-retry";
 import { GEMINI_MODEL } from "./config";
 import {
   noteRateLimit,
@@ -33,8 +33,11 @@ export type ClassifyBatchResult = {
   usage: ClassifyBatchUsage;
   latencyMs: number;
   failed: boolean;
+  fatal: boolean;
   recoveredReviewIds: string[];
   failedReviewIds: string[];
+  retried429Count: number;
+  repairedBatches: number;
 };
 
 type SingleBatchResult = {
@@ -42,6 +45,15 @@ type SingleBatchResult = {
   pipelineIssues: string[];
   usage: ClassifyBatchUsage;
   failed: boolean;
+  fatal: boolean;
+  retried429Count: number;
+  repaired: boolean;
+};
+
+type BatchMetrics = {
+  retried429Count: number;
+  repaired: boolean;
+  fatal: boolean;
 };
 
 type RetryAfterTracker = {
@@ -57,6 +69,7 @@ const PROMPT_PATH = path.join(process.cwd(), "prompts", "classify-v1.txt");
 const REQUEST_TIMEOUT_MS = 30_000;
 const MAX_RETRIES = 4;
 const RETRYABLE_STATUSES = new Set([429, 500, 503]);
+const FATAL_STATUSES = new Set([400, 401, 403, 404]);
 const NETWORK_ERROR_CODES = new Set([
   "ECONNABORTED",
   "ECONNREFUSED",
@@ -75,6 +88,20 @@ const EMPTY_USAGE: ClassifyBatchUsage = {
   outputTokens: 0,
   totalTokens: 0,
 };
+
+class FatalGeminiError extends Error {
+  readonly status?: number;
+
+  constructor(message: string, status?: number) {
+    super(message);
+    this.name = "FatalGeminiError";
+    this.status = status;
+  }
+}
+
+function isFatalGeminiError(error: unknown): boolean {
+  return error instanceof FatalGeminiError;
+}
 
 function escapeReviewTags(text: string): string {
   return text.replace(/<\/?review/gi, "[tag]");
@@ -305,6 +332,7 @@ async function generateWithRetry(
   contents: string,
   systemInstruction: string,
   tracker: RetryAfterTracker,
+  metrics: BatchMetrics,
 ): Promise<GeneratedContent> {
   return pRetry(
     async () => {
@@ -325,8 +353,8 @@ async function generateWithRetry(
         };
       } catch (error) {
         const status = getHttpStatus(error);
-        if (status === 400 || status === 403) {
-          throw new AbortError(failFastMessage(error));
+        if (status !== undefined && FATAL_STATUSES.has(status)) {
+          throw new FatalGeminiError(failFastMessage(error), status);
         }
         throw error;
       }
@@ -337,9 +365,12 @@ async function generateWithRetry(
       factor: 2,
       maxTimeout: 60_000,
       randomize: true,
-      onFailedAttempt: ({ error }) => {
+      onFailedAttempt: ({ error, retriesLeft }) => {
         if (getHttpStatus(error) === 429) {
           noteRateLimit(tracker.retryAfterSeconds);
+          if (retriesLeft > 0) {
+            metrics.retried429Count += 1;
+          }
         }
       },
       shouldRetry: ({ error }) => isRetryableError(error),
@@ -373,8 +404,8 @@ async function generateOnce(
     if (status === 429) {
       noteRateLimit(tracker.retryAfterSeconds);
     }
-    if (status === 400 || status === 403) {
-      throw new Error(failFastMessage(error));
+    if (status !== undefined && FATAL_STATUSES.has(status)) {
+      throw new FatalGeminiError(failFastMessage(error), status);
     }
     throw error;
   }
@@ -387,7 +418,7 @@ async function repairJson(
   validationErrors: string,
   systemInstruction: string,
   tracker: RetryAfterTracker,
-): Promise<{ content?: GeneratedContent; error?: string }> {
+): Promise<{ content?: GeneratedContent; error?: string; fatal?: boolean }> {
   const contents = [
     "Your previous response could not be validated. Return corrected JSON only, with no markdown, code fences, or commentary.",
     "Original reviews:",
@@ -407,7 +438,10 @@ async function repairJson(
     );
     return { content };
   } catch (error) {
-    return { error: errorMessage(error) };
+    return {
+      error: errorMessage(error),
+      fatal: isFatalGeminiError(error),
+    };
   }
 }
 
@@ -418,6 +452,11 @@ async function classifyReviews(
   tracker: RetryAfterTracker,
 ): Promise<SingleBatchResult> {
   const pipelineIssues: string[] = [];
+  const metrics: BatchMetrics = {
+    retried429Count: 0,
+    repaired: false,
+    fatal: false,
+  };
   let usage = { ...EMPTY_USAGE };
 
   let generated: GeneratedContent;
@@ -427,6 +466,7 @@ async function classifyReviews(
       reviews.map(formatReview).join("\n"),
       systemInstruction,
       tracker,
+      metrics,
     );
   } catch (error) {
     return {
@@ -434,6 +474,8 @@ async function classifyReviews(
       pipelineIssues: [`Gemini request failed: ${errorMessage(error)}`],
       usage,
       failed: true,
+      ...metrics,
+      fatal: isFatalGeminiError(error),
     };
   }
 
@@ -457,6 +499,7 @@ async function classifyReviews(
   }
 
   if (!parsed || !parsed.success) {
+    metrics.repaired = true;
     pipelineIssues.push(validationErrors ?? "Response was invalid.");
 
     const repair = await repairJson(
@@ -473,6 +516,9 @@ async function classifyReviews(
     }
     if (repair.error) {
       pipelineIssues.push(`Repair call failed: ${repair.error}`);
+    }
+    if (repair.fatal) {
+      metrics.fatal = true;
     }
 
     if (repair.content) {
@@ -502,6 +548,7 @@ async function classifyReviews(
       pipelineIssues,
       usage,
       failed: true,
+      ...metrics,
     };
   }
 
@@ -510,6 +557,7 @@ async function classifyReviews(
     pipelineIssues,
     usage,
     failed: false,
+    ...metrics,
   };
 }
 
@@ -570,8 +618,11 @@ export async function classifyBatch(
       usage: main.usage,
       latencyMs: performance.now() - startedAt,
       failed: true,
+      fatal: main.fatal,
       recoveredReviewIds: [],
       failedReviewIds: reviews.map((review) => review.id),
+      retried429Count: main.retried429Count,
+      repairedBatches: main.repaired ? 1 : 0,
     };
   }
 
@@ -607,8 +658,11 @@ export async function classifyBatch(
       usage: main.usage,
       latencyMs: performance.now() - startedAt,
       failed: false,
+      fatal: false,
       recoveredReviewIds: [],
       failedReviewIds: [],
+      retried429Count: main.retried429Count,
+      repairedBatches: main.repaired ? 1 : 0,
     };
   }
 
@@ -654,7 +708,10 @@ export async function classifyBatch(
     usage: addUsage(main.usage, recovery.usage),
     latencyMs: performance.now() - startedAt,
     failed: false,
+    fatal: false,
     recoveredReviewIds,
     failedReviewIds,
+    retried429Count: main.retried429Count + recovery.retried429Count,
+    repairedBatches: main.repaired || recovery.repaired ? 1 : 0,
   };
 }
